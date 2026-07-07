@@ -1,0 +1,5 @@
+[AutoRun]
+open=fake_trojan.exe
+action=Open folder to view files
+label=USB Drive
+icon=fake_trojan.exe

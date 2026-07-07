@@ -272,12 +272,24 @@ class MainWindow(QMainWindow):
             import psutil
             cpu = psutil.cpu_percent(interval=None)
             ram = psutil.virtual_memory().percent
+            usb_status = getattr(self, "_usb_status_text", "")
+            extra = f"   {usb_status}" if usb_status else ""
             self._sbar.showMessage(
                 f"CPU: {cpu:.0f}%   RAM: {ram:.0f}%   "
-                f"CyberGuard AI  ·  Running"
+                f"CyberGuard AI  ·  Running{extra}"
             )
         except Exception:
             pass
+
+    def set_usb_scanning(self, drive: str, scanning: bool) -> None:
+        """Show/hide USB scanning indicator in status bar."""
+        if scanning:
+            self._usb_status_text = f"🔍 Scanning USB {drive}…"
+            self._sb_prot.setText(f"● Protection Active  |  🔍 Scanning {drive}")
+        else:
+            self._usb_status_text = ""
+            if self._prot_on:
+                self._sb_prot.setText("● Protection Active")
 
     # ── page accessors ─────────────────────────────────────────────────────
     @property
