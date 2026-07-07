@@ -82,6 +82,8 @@ class AppController(QObject):
     _sig_usb_inserted = pyqtSignal(str, str)        # (drive, label)
     _sig_usb_removed  = pyqtSignal(str)             # drive
     _sig_usb_complete = pyqtSignal(object)          # USBScanResult
+    _sig_usb_progress = pyqtSignal(str, int)        # (file_path, count) NEW
+    _sig_usb_threat   = pyqtSignal(object)          # ThreatResult (per USB threat) NEW
     _sig_refresh_procs= pyqtSignal(list)            # process snapshot
     _sig_refresh_net  = pyqtSignal(list)            # connection snapshot
 
@@ -120,6 +122,8 @@ class AppController(QObject):
         self._sig_usb_inserted.connect(self._on_usb_inserted)
         self._sig_usb_removed.connect(self._on_usb_removed)
         self._sig_usb_complete.connect(self._on_usb_scan_complete)
+        self._sig_usb_progress.connect(self._on_usb_progress)         # NEW
+        self._sig_usb_threat.connect(self._on_usb_threat_found)        # NEW
         self._sig_refresh_procs.connect(self._on_refresh_processes)
         self._sig_refresh_net.connect(self._on_refresh_connections)
 
@@ -155,6 +159,8 @@ class AppController(QObject):
         self.usb_detector.on_removed  = lambda d:    self._sig_usb_removed.emit(d)
         self.usb_scanner.on_complete  = lambda r:    self._sig_usb_complete.emit(r)
         self.usb_scanner.on_warning   = lambda msg, d: logger.warning(f"USB: {msg}")
+        self.usb_scanner.on_progress  = lambda fp, n: self._sig_usb_progress.emit(fp, n)   # NEW
+        self.usb_scanner.on_threat_found = lambda r: self._sig_usb_threat.emit(r)           # NEW
 
     # ──────────────────────────────────────────
     # Start all services
@@ -310,6 +316,7 @@ class AppController(QObject):
     def _on_usb_inserted(self, drive: str, label: str) -> None:
         self.window.usb_view.on_usb_inserted(drive, label)
         self.window.dashboard.log("USB", f"USB inserted: {drive} ({label})")
+        self.window.set_usb_scanning(drive, True)           # NEW — status bar indicator
         notifier.usb_inserted(drive, label)
         db_manager.insert_usb_event(label, drive, "Inserted")
 
@@ -319,6 +326,7 @@ class AppController(QObject):
 
     def _on_usb_removed(self, drive: str) -> None:
         self.window.usb_view.on_usb_removed(drive)
+        self.window.set_usb_scanning(drive, False)          # NEW
         self.window.dashboard.log("USB", f"USB removed: {drive}")
 
     def _on_usb_scan_complete(self, result: USBScanResult) -> None:
@@ -327,11 +335,41 @@ class AppController(QObject):
             result.files_scanned, result.threats_found,
             len(result.hidden_files),
         )
+        self.window.set_usb_scanning(result.drive, False)   # NEW — clear indicator
+        # Navigate to USB view if threats found
         if result.threats_found > 0 or result.autorun_files:
+            self.window.navigate_to("usb")
             self.window.ai_assistant.report_usb_threat(
                 result.drive, result.threats_found, result.security_warnings
             )
             notifier.usb_threat(result.drive, result.threats_found)
+        self._update_dashboard_stats()
+
+    def _on_usb_progress(self, file_path: str, count: int) -> None:
+        """Live USB scan progress — update USB view."""
+        self.window.usb_view.on_scan_progress(file_path, count)
+
+    def _on_usb_threat_found(self, result: ThreatResult) -> None:
+        """A threat was found on USB — add it to USB view and notify."""
+        import os
+        self.window.usb_view.add_threat(
+            os.path.basename(result.file_path),
+            result.threat_name,
+            result.threat_level.value,
+            result.threat_score,
+        )
+        self.window.dashboard.log(
+            "CRITICAL" if result.threat_level.value == "Critical" else "WARN",
+            f"USB threat: [{result.threat_score}/100] {result.threat_name} "
+            f"— {os.path.basename(result.file_path)}",
+        )
+        # Auto-quarantine if enabled
+        settings = self.window.settings_view.get_settings()
+        if settings.get("auto_quarantine") and result.threat_level.value in ("Critical", "Dangerous"):
+            self.quarantine_mgr.quarantine_file(
+                result.file_path, result.threat_name,
+                result.threat_level.value, result.threat_score, result.details,
+            )
 
     # ──────────────────────────────────────────
     # Process / Network handlers

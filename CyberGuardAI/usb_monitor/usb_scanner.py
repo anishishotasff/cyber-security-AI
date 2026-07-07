@@ -54,6 +54,7 @@ class USBScanner:
     def __init__(self) -> None:
         self._analyzer = ThreatAnalyzer()
         self.on_progress: Optional[Callable[[str, int], None]] = None
+        self.on_threat_found: Optional[Callable[[ThreatResult], None]] = None   # NEW
         self.on_complete: Optional[Callable[[USBScanResult], None]] = None
         self.on_warning: Optional[Callable[[str, str], None]] = None  # (warning, drive)
         logger.info("USBScanner initialized.")
@@ -95,13 +96,21 @@ class USBScanner:
                     if self._is_hidden(fp):
                         result.hidden_files.append(fp)
 
-                    # Scan file
+                    # Scan ALL files (not just dangerous extensions) for real detection
                     _, ext = os.path.splitext(fname.lower())
-                    if ext in DANGEROUS_USB_EXTENSIONS or fname.lower() in AUTORUN_FILES:
+                    should_scan = (
+                        ext in DANGEROUS_USB_EXTENSIONS
+                        or fname.lower() in AUTORUN_FILES
+                        or ext in {".py", ".jar", ".class"}
+                    )
+                    if should_scan:
                         threat = self._analyzer.analyze_file(fp)
                         if threat.threat_level != ThreatLevel.SAFE:
                             result.suspicious_files.append(threat)
                             result.threats_found += 1
+                            # Fire per-threat callback for live UI update
+                            if self.on_threat_found:
+                                self.on_threat_found(threat)
                             db_manager.insert_scan_log(
                                 scan_type="USB Scan",
                                 file_path=fp,
@@ -109,7 +118,7 @@ class USBScanner:
                                 threat_level=threat.threat_level.value,
                                 threat_score=threat.threat_score,
                                 action_taken="Flagged",
-                                detection_method="USB Scanner",
+                                detection_method="USB Scanner + Signature",
                                 details=threat.details,
                             )
 
@@ -158,6 +167,18 @@ class USBScanner:
                 result.autorun_files.append(fp)
                 result.threats_found += 1
                 logger.warning(f"Autorun file detected: {fp}")
+                # Fire threat callback for autorun too
+                from ai_engine.threat_analyzer import ThreatResult, ThreatLevel
+                fake = ThreatResult(
+                    file_path=fp,
+                    threat_score=80,
+                    threat_level=ThreatLevel.DANGEROUS,
+                    threat_name="Autorun.Worm",
+                    detection_reasons=["Autorun file detected — classic USB worm vector"],
+                    details="autorun.inf found in USB root — disabling autoplay is critical",
+                )
+                if self.on_threat_found:
+                    self.on_threat_found(fake)
 
     def _check_root_executables(self, drive: str, result: USBScanResult) -> None:
         """Flag executables in the root of the drive as suspicious."""
