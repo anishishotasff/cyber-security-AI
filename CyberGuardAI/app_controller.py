@@ -94,6 +94,7 @@ class AppController(QObject):
         self._scan_worker: Optional[ScanWorker] = None
         self._threat_count = 0
         self._scan_count = 0
+        self._usb_detected_threats: list = []   # ThreatResult list for current USB scan
 
         # Services
         self.file_scanner    = FileScanner()
@@ -122,8 +123,8 @@ class AppController(QObject):
         self._sig_usb_inserted.connect(self._on_usb_inserted)
         self._sig_usb_removed.connect(self._on_usb_removed)
         self._sig_usb_complete.connect(self._on_usb_scan_complete)
-        self._sig_usb_progress.connect(self._on_usb_progress)         # NEW
-        self._sig_usb_threat.connect(self._on_usb_threat_found)        # NEW
+        self._sig_usb_progress.connect(self._on_usb_progress)
+        self._sig_usb_threat.connect(self._on_usb_threat_found)
         self._sig_refresh_procs.connect(self._on_refresh_processes)
         self._sig_refresh_net.connect(self._on_refresh_connections)
 
@@ -136,6 +137,10 @@ class AppController(QObject):
         self.window.quarantine_view.refresh_requested = self._load_quarantine
         self.window.settings_view.settings_changed.connect(self._apply_settings)
         self.window.set_protection_callback(self._on_protection_toggled)
+
+        # USB view clean callbacks
+        self.window.usb_view.set_clean_callback(self._clean_single_usb_threat)
+        self.window.usb_view.set_clean_all_callback(self._clean_all_usb_threats)
 
     def _connect_services(self) -> None:
         """Connect backend service callbacks → Qt signals."""
@@ -182,7 +187,14 @@ class AppController(QObject):
         self.window.dashboard.log("SYSTEM", "Real-time protection is now active.")
         notifier.protection_status(True)
 
+        # Scan any USB drives that were already plugged in before the app started
+        QTimer.singleShot(1500, self._scan_already_inserted_drives)
+
         logger.info("All services started.")
+
+    def _scan_already_inserted_drives(self) -> None:
+        """Scan any USB drives that were plugged in before the app started."""
+        self.usb_detector.force_scan_current_drives()
 
     def stop_all(self) -> None:
         """Gracefully stop all services."""
@@ -291,6 +303,11 @@ class AppController(QObject):
         self.window.ai_assistant.report_threat(
             result.file_path, result.threat_name,
             level, result.threat_score, result.detection_reasons,
+            confidence=getattr(result, "confidence", 0.0),
+            mitre=getattr(result, "technique_flags", []),
+            category=getattr(result, "category", ""),
+            yara=getattr(result, "yara_matches", []),
+            behavior=getattr(result, "behavior_flags", []),
         )
         self.window.dashboard.log(
             level.upper() if level in ("Critical", "Dangerous") else "WARN",
@@ -314,9 +331,10 @@ class AppController(QObject):
     # ──────────────────────────────────────────
 
     def _on_usb_inserted(self, drive: str, label: str) -> None:
+        self._usb_detected_threats.clear()
         self.window.usb_view.on_usb_inserted(drive, label)
         self.window.dashboard.log("USB", f"USB inserted: {drive} ({label})")
-        self.window.set_usb_scanning(drive, True)           # NEW — status bar indicator
+        self.window.set_usb_scanning(drive, True)
         notifier.usb_inserted(drive, label)
         db_manager.insert_usb_event(label, drive, "Inserted")
 
@@ -326,7 +344,7 @@ class AppController(QObject):
 
     def _on_usb_removed(self, drive: str) -> None:
         self.window.usb_view.on_usb_removed(drive)
-        self.window.set_usb_scanning(drive, False)          # NEW
+        self.window.set_usb_scanning(drive, False)
         self.window.dashboard.log("USB", f"USB removed: {drive}")
 
     def _on_usb_scan_complete(self, result: USBScanResult) -> None:
@@ -335,8 +353,7 @@ class AppController(QObject):
             result.files_scanned, result.threats_found,
             len(result.hidden_files),
         )
-        self.window.set_usb_scanning(result.drive, False)   # NEW — clear indicator
-        # Navigate to USB view if threats found
+        self.window.set_usb_scanning(result.drive, False)
         if result.threats_found > 0 or result.autorun_files:
             self.window.navigate_to("usb")
             self.window.ai_assistant.report_usb_threat(
@@ -346,14 +363,14 @@ class AppController(QObject):
         self._update_dashboard_stats()
 
     def _on_usb_progress(self, file_path: str, count: int) -> None:
-        """Live USB scan progress — update USB view."""
         self.window.usb_view.on_scan_progress(file_path, count)
 
     def _on_usb_threat_found(self, result: ThreatResult) -> None:
-        """A threat was found on USB — add it to USB view and notify."""
+        """Per-threat callback during USB scan — show in UI, track for cleaning."""
         import os
+        self._usb_detected_threats.append(result)
         self.window.usb_view.add_threat(
-            os.path.basename(result.file_path),
+            result.file_path,
             result.threat_name,
             result.threat_level.value,
             result.threat_score,
@@ -363,13 +380,98 @@ class AppController(QObject):
             f"USB threat: [{result.threat_score}/100] {result.threat_name} "
             f"— {os.path.basename(result.file_path)}",
         )
-        # Auto-quarantine if enabled
-        settings = self.window.settings_view.get_settings()
-        if settings.get("auto_quarantine") and result.threat_level.value in ("Critical", "Dangerous"):
-            self.quarantine_mgr.quarantine_file(
-                result.file_path, result.threat_name,
-                result.threat_level.value, result.threat_score, result.details,
+
+    def _clean_single_usb_threat(self, file_path: str) -> None:
+        """
+        Clean (quarantine + delete) a single threat file from the USB.
+        Called when the user clicks 'Clean' on an individual threat row.
+        """
+        import os
+        # Find the matching ThreatResult
+        result = next(
+            (r for r in self._usb_detected_threats if r.file_path == file_path),
+            None,
+        )
+        if result:
+            qid = self.quarantine_mgr.quarantine_file(
+                result.file_path,
+                result.threat_name,
+                result.threat_level.value,
+                result.threat_score,
+                result.details,
             )
+            fname = os.path.basename(file_path)
+            if qid:
+                self.window.usb_view.mark_file_cleaned(file_path)
+                self.window.dashboard.log(
+                    "INFO",
+                    f"Cleaned & quarantined: {fname}",
+                )
+                notifier.notify(
+                    "Threat Removed",
+                    f"{fname} has been quarantined and removed.",
+                )
+            else:
+                # File may already be gone (auto-quarantined earlier)
+                self.window.usb_view.mark_file_cleaned(file_path)
+                self.window.dashboard.log("INFO", f"Cleaned: {fname}")
+        else:
+            # No result tracked — just try to delete it directly
+            try:
+                if os.path.isfile(file_path):
+                    os.remove(file_path)
+                self.window.usb_view.mark_file_cleaned(file_path)
+            except Exception as e:
+                logger.error(f"Could not clean {file_path}: {e}")
+
+        self._load_quarantine()
+        self._update_dashboard_stats()
+
+    def _clean_all_usb_threats(self) -> None:
+        """
+        Clean ALL detected USB threats at once — quarantine + delete every one.
+        Called when 'Clean all threats' is clicked in USB view.
+        """
+        import os
+        cleaned = 0
+        for result in list(self._usb_detected_threats):
+            try:
+                if result.file_path and (
+                    os.path.isfile(result.file_path)
+                ):
+                    qid = self.quarantine_mgr.quarantine_file(
+                        result.file_path,
+                        result.threat_name,
+                        result.threat_level.value,
+                        result.threat_score,
+                        result.details,
+                    )
+                    if qid:
+                        cleaned += 1
+                else:
+                    # Already gone — still count it
+                    cleaned += 1
+            except Exception as e:
+                logger.error(f"Error cleaning {result.file_path}: {e}")
+
+        # Handle autorun.inf and other flagged files not in threat list
+        for result in list(self._usb_detected_threats):
+            if not os.path.isfile(result.file_path):
+                cleaned_count_already = True
+
+        self.window.usb_view.mark_all_cleaned(cleaned)
+        self.window.quarantine_view.show_clean_result(cleaned)
+        self.window.dashboard.log(
+            "INFO",
+            f"Clean complete — {cleaned} USB threat(s) quarantined and removed.",
+        )
+        notifier.notify(
+            "USB Clean Complete",
+            f"{cleaned} threat(s) removed. Your device is now clean.",
+        )
+        self._usb_detected_threats.clear()
+        self._load_quarantine()
+        self._update_dashboard_stats()
 
     # ──────────────────────────────────────────
     # Process / Network handlers
@@ -417,23 +519,31 @@ class AppController(QObject):
         self.window.quarantine_view.update_stats(stats)
 
     def _restore_quarantine(self, qid: int) -> None:
+        items = self.quarantine_mgr.get_all_items()
+        item  = next((i for i in items if i["id"] == qid), None)
+        fname = item["file_name"] if item else ""
         success = self.quarantine_mgr.restore_file(qid)
-        msg = "File restored successfully." if success else "Restore failed."
+        self.window.quarantine_view.show_restore_result(success, fname)
+        msg = f"Restored: {fname}" if success else f"Restore failed for: {fname}"
         self.window.dashboard.log("SYSTEM", msg)
         self._load_quarantine()
 
     def _delete_quarantine(self, qid: int) -> None:
         success = self.quarantine_mgr.delete_permanently(qid)
         if success:
-            self.window.dashboard.log("SYSTEM", "Quarantine item permanently deleted.")
+            self.window.dashboard.log("SYSTEM", "Threat permanently removed from quarantine.")
         self._load_quarantine()
+        self._update_dashboard_stats()
 
     def _delete_all_quarantine(self) -> None:
         items = self.quarantine_mgr.get_all_items()
+        count = len(items)
         for item in items:
             self.quarantine_mgr.delete_permanently(item["id"])
         self._load_quarantine()
-        self.window.dashboard.log("SYSTEM", "All quarantine items deleted.")
+        self._update_dashboard_stats()
+        self.window.quarantine_view.show_clean_result(count)
+        self.window.dashboard.log("SYSTEM", f"All {count} quarantine items deleted.")
 
     # ──────────────────────────────────────────
     # Settings

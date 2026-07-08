@@ -248,8 +248,9 @@ class ScanView(QWidget):
             "Critical": C["red"], "Dangerous": C["orange"],
             "Suspicious": C["yellow"],
         }.get(level, C["text2"])
+        score_txt = f"{score}/100"
         for i, txt in enumerate([
-            name, level, f"{score}/100", os.path.basename(path), reason[:70]
+            name, level, score_txt, os.path.basename(path), reason[:70]
         ]):
             item = QTableWidgetItem(txt)
             item.setForeground(QColor(col))
